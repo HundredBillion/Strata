@@ -56,7 +56,7 @@ import statistics
 import subprocess
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
@@ -270,6 +270,56 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
     return not re.search(r"unknown (?:argument|option): " + re.escape(flag), answer)
+
+
+def engine_flag_choices(engine: Path) -> dict[str, list[str]]:
+    """The value choices the engine's `--help` documents per flag, e.g. ``--kv auto|fp16|fp8``.
+
+    Only flags written with a ``a|b|c`` list are returned; a flag documented as ``N`` or ``PATH``
+    has no fixed choices and is absent. Empty when the binary cannot be run here, so callers keep
+    the static table unchanged rather than excluding everything.
+    """
+    try:
+        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, text=True, errors="replace",
+                              timeout=20, env=engine_env(engine))
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    out: dict[str, list[str]] = {}
+    for flag, choices in re.findall(r"(--[a-z0-9-]+) ([A-Za-z0-9_.]+(?:\|[A-Za-z0-9_.]+)+)", text):
+        merged = out.setdefault(flag, [])
+        merged.extend(c for c in choices.split("|") if c not in merged)
+    return out
+
+
+def fit_values_to_engine(dims: Sequence[Dimension], choices: dict[str, list[str]],
+                         ) -> tuple[list[Dimension], list[dict[str, str]]]:
+    """Restrict each single-flag dimension's values to the choices the engine documents.
+
+    Values the engine does not list would only record a boot failure, so they are dropped and
+    reported. Documented choices the table lacks are added, except ``auto``: that is the engine's
+    own default, which the sweep's baseline already measures. Boolean and numeric dimensions, and
+    flags without a documented choice list, are left as they are.
+    """
+    kept: list[Dimension] = []
+    notes: list[dict[str, str]] = []
+    for dim in dims:
+        allowed = choices.get(dim.flags[0]) if len(dim.flags) == 1 else None
+        if not allowed or not all(isinstance(v, str) for v in dim.values):
+            kept.append(dim)
+            continue
+        dropped = [v for v in dim.values if v not in allowed]
+        values = [v for v in dim.values if v in allowed]
+        values += [c for c in allowed if c not in values and c != "auto"]
+        if dropped:
+            notes.append({"id": f"{dim.id}={','.join(dropped)}",
+                          "reason": f"the engine binary does not accept {dim.flags[0]} {'|'.join(dropped)} "
+                                    f"(it documents {'|'.join(allowed)}), so those candidates could not start"})
+        if values:
+            kept.append(replace(dim, values=tuple(values)))
+        else:
+            notes.append({"id": dim.id, "reason": f"none of its values are accepted by the engine's {dim.flags[0]}"})
+    return kept, notes
 
 
 # --------------------------------------------------------------------------- the job
@@ -781,6 +831,9 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
     """
     flags = engine_flag_inventory(engine, wanted=dimension_flags() | _arm_flags())
     offered, excluded = validate_dimensions(backend, flags)
+    if flags is not None:
+        offered, value_notes = fit_values_to_engine(offered, engine_flag_choices(engine))
+        excluded.extend(value_notes)
     held = set(hold)
     dimensions = [{"id": d.id, "values": list(d.values), "flags": list(d.flags), "help": d.help,
                    "benchmark_only": d.benchmark_only} for d in offered if d.id not in held]
