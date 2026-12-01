@@ -51,6 +51,7 @@ import os
 import platform
 from strata_control import sysinfo
 from strata_control.childenv import quiet_crash_env
+import re
 import statistics
 import subprocess
 import time
@@ -268,7 +269,7 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    return f"unknown argument: {flag}" not in answer
+    return not re.search(r"unknown (?:argument|option): " + re.escape(flag), answer)
 
 
 # --------------------------------------------------------------------------- the job
