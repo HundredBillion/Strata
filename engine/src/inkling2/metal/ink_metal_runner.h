@@ -127,7 +127,7 @@ struct InkMetalRunner {
     // What DFlash 2 takes: the widened weights and the Q8 unembed screen (about 1.1 GiB) plus the per-slot context rings (about 43 MiB each); the load prints what it really took.
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
-    // STRATA_INK_VERIFY_M1=1 (opt-in): a verify window of M = 2..8 rows (DFlash 2 checks kBlock = 8) returns bit-identical logits to
+    // STRATA_INK_M_INVARIANT=1 (opt-in, the Metal side of #6960's switch): a verify window of M = 2..8 rows (DFlash 2 checks kBlock = 8) returns bit-identical logits to
     // one-token steps, so drafting cannot change greedy tokens.  Two things differ otherwise: on every GPU the BF16 mv / mm8 kernels
     // sum a row in another order than mv1, and Apple10 switches the trunk to MPP from M = 4..5 and S6 to mm8 from M = 2.
     bool verify_m1_match = false;
@@ -1072,7 +1072,7 @@ struct InkMetalRunner {
         }
 
         if (!(m5.active && !m5.exact)) {   // not the M5 Max FAST mode, which is lossy by design (its EXACT mode has exact_verify_m1_match)
-            const char* e = std::getenv("STRATA_INK_VERIFY_M1");
+            const char* e = std::getenv("STRATA_INK_M_INVARIANT");
             verify_m1_match = (e && e[0] == '1');
         }
         fprintf(stderr,
