@@ -411,6 +411,32 @@ struct InkMetalDFlash2 {
 
     void reset_slot(int slot) {
         if (slot >= 0 && slot < max_slots) { lo[slot] = 0; hi[slot] = 0; }
+        if (slot >= 0 && slot < (int)skip_below.size()) skip_below[(size_t)slot] = 0;
+    }
+
+    // The end of a request's prompt (as on HIP): rows more than kRingCap - 16 positions before it are never attended (the window is
+    // kWin), so a prefill batch skips them. STRATA_INK_DFLASH2_TAIL_INGEST=0 ingests every prompt row (the old behaviour).
+    std::vector<int64_t> skip_below;
+    static bool tail_ingest_on() {
+        static const bool on = [] { const char* e = std::getenv("STRATA_INK_DFLASH2_TAIL_INGEST"); return !(e && e[0] == '0'); }();
+        return on;
+    }
+    void hint_prompt(int slot, int prompt_len) {
+        if (slot < 0 || slot >= max_slots || !tail_ingest_on()) return;
+        if (skip_below.size() < (size_t)max_slots) skip_below.assign((size_t)max_slots, 0);
+        constexpr int kKeep = kRingCap - 16;
+        skip_below[(size_t)slot] = prompt_len > kKeep ? (int64_t)prompt_len - kKeep : 0;
+    }
+    // the number of leading rows of a batch that no draft can ever read (the scan stops at the first row that matters)
+    int skip_prefix(const int32_t* slot_ids, const int32_t* pos_ids, int M) const {
+        if (skip_below.empty()) return 0;
+        int i = 0;
+        while (i < M) {
+            const int s = slot_ids[i];
+            if (s < 0 || s >= (int)skip_below.size() || skip_below[(size_t)s] <= 0 || pos_ids[i] >= skip_below[(size_t)s]) break;
+            ++i;
+        }
+        return i;
     }
 
     void rollback_slot(int slot, int keep_len) {
@@ -454,14 +480,14 @@ struct InkMetalDFlash2 {
     // Ingest 4 target taps (b_taps4[0..2, M, 2304] + b_h_norm[M, 2304]) into DFlash 2 context rings!
     void ingest_taps(const mtl::Buffer& b_taps4, const mtl::Buffer& b_h_norm,
                      const mtl::Buffer& b_slot_ids, const mtl::Buffer& b_pos,
-                     const int32_t* slot_ids, const int32_t* pos_ids, int M) {
-        if (!ready || M <= 0) return;
+                     const int32_t* slot_ids, const int32_t* pos_ids, int M, int skip_rows = 0) {
+        if (!ready || M <= 0 || skip_rows >= M) return;
         constexpr int kKeep = kRingCap - 16;
 
         // Track per-slot lo/hi bounds and skip early prefill rows outside the 2096-token sliding window!
         std::vector<int64_t> mx((size_t)max_slots, -1), mn((size_t)max_slots, INT64_MAX);
         std::vector<int> cnt((size_t)max_slots, 0);
-        for (int i = 0; i < M; ++i) {
+        for (int i = skip_rows; i < M; ++i) {
             const int s = slot_ids[i];
             if (s < 0 || s >= max_slots) continue;
             mx[s] = std::max<int64_t>(mx[s], pos_ids[i]);
@@ -482,6 +508,7 @@ struct InkMetalDFlash2 {
             for (int i = 1; i < M; ++i) if (slot_ids[i] != slot_ids[0]) { all_same = false; break; }
             if (all_same) start_row = M - kKeep;
         }
+        start_row = std::max(start_row, skip_rows);
 
         const int M_stride = M * kHidden;
         const int N_fc = kHidden, K_fc = kTargets * kHidden;

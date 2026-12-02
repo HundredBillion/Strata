@@ -190,6 +190,7 @@ public:
     // A long prompt never feeds the drafter (its steps are plain from kMetalDflash2CtxCut tokens on, and the prompt-speed cost of the ingest is skipped).
     void hint_prompt_len(int slot, int prompt_len) override {
         if (slot >= 0 && slot < (int)runner_.df2_slot_off.size()) runner_.df2_slot_off[(size_t)slot] = (prompt_len >= ink_metal::metal_dflash2_ctx_cut()) ? 1 : 0;
+        if (runner_.use_dflash2) runner_.df2.hint_prompt(slot, prompt_len);
     }
 
     std::string device_info() const override {
