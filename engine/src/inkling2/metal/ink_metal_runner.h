@@ -2917,7 +2917,8 @@ struct InkMetalRunner {
             bool all_off = !step.slot_ids.empty();
             for (int s : step.slot_ids) if (s < 0 || s >= (int)df2_slot_off.size() || !df2_slot_off[(size_t)s]) { all_off = false; break; }
             if (!all_off)
-            df2.ingest_taps(b_taps4, b_h_norm, b_slot_ids, b_pos, step.slot_ids.data(), step.pos.data(), M);
+            df2.ingest_taps(b_taps4, b_h_norm, b_slot_ids, b_pos, step.slot_ids.data(), step.pos.data(), M,
+                            df2.skip_prefix(step.slot_ids.data(), step.pos.data(), M));
         }
 
         // Update latest f_rnn per slot if taps were captured (tree mode commits via commit_tree_path!)
