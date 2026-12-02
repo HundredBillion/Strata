@@ -183,13 +183,13 @@ public:
     // The one drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a Mac that pages its model a draft step reads more pages, so from 2048 tokens on the step is plain.
     bool draft_plain_now(int ctx_pos) const override {
         if (!runner_.use_dflash2) return false;
-        if (ctx_pos >= ink_metal::kMetalDflash2CtxCut) return true;
+        if (ctx_pos >= ink_metal::metal_dflash2_ctx_cut()) return true;
         return strata::core::ink_draft_plain_step(runner_.draft_hybrid, ctx_pos, runner_.draft_user_on);
     }
 
     // A long prompt never feeds the drafter (its steps are plain from kMetalDflash2CtxCut tokens on, and the prompt-speed cost of the ingest is skipped).
     void hint_prompt_len(int slot, int prompt_len) override {
-        if (slot >= 0 && slot < (int)runner_.df2_slot_off.size()) runner_.df2_slot_off[(size_t)slot] = (prompt_len >= ink_metal::kMetalDflash2CtxCut) ? 1 : 0;
+        if (slot >= 0 && slot < (int)runner_.df2_slot_off.size()) runner_.df2_slot_off[(size_t)slot] = (prompt_len >= ink_metal::metal_dflash2_ctx_cut()) ? 1 : 0;
     }
 
     std::string device_info() const override {

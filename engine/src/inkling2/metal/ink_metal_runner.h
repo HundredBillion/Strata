@@ -34,6 +34,15 @@ inline constexpr bool kMetalDflash2Available = true;
 // From this many tokens of context a step is plain, and a request whose prompt is this long never feeds the drafter (measured on the M5 Max, SQv2-20: 4K and 8K documents lose 9 to 12 percent
 // decode and 25 percent prompt speed with the drafter, the drafter only pays on code / json / tool style text).
 inline constexpr int kMetalDflash2CtxCut = 3072;
+// STRATA_INK_DFLASH2_CTX_CUT=N (local, opt-in): the same limit, read once; unset keeps kMetalDflash2CtxCut.
+inline int metal_dflash2_ctx_cut() {
+    static const int cut = [] {
+        const char* e = std::getenv("STRATA_INK_DFLASH2_CTX_CUT");
+        const int v = e ? std::atoi(e) : 0;
+        return v > 0 ? v : kMetalDflash2CtxCut;
+    }();
+    return cut;
+}
 }  // namespace ink_metal
 
 namespace ink_metal {
@@ -1065,6 +1074,7 @@ struct InkMetalRunner {
                     use_dflash2 = true;
                     fprintf(stderr, "[ink_metal] DFlash 2 loaded: %.0f MiB allocated (the memory rule counted %.0f MiB)\n",
                             (double)(cx->allocated() - df2_alloc0) / 1048576.0, (double)df2_bytes_estimate(max_slots) / 1048576.0);
+                    fprintf(stderr, "[ink_metal] DFlash 2 context limit: %d tokens (STRATA_INK_DFLASH2_CTX_CUT)\n", metal_dflash2_ctx_cut());
                 } else {
                     fprintf(stderr, "[ink_metal] DFlash 2 init skipped (%s): %s\n", df2_path.c_str(), df2_err.c_str());
                 }
