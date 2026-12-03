@@ -183,13 +183,14 @@ public:
     // The one drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a Mac that pages its model a draft step reads more pages, so from 2048 tokens on the step is plain.
     bool draft_plain_now(int ctx_pos) const override {
         if (!runner_.use_dflash2) return false;
-        if (ctx_pos >= ink_metal::kMetalDflash2CtxCut) return true;
+        if (ctx_pos >= ink_metal::metal_dflash2_ctx_cut()) return true;
         return strata::core::ink_draft_plain_step(runner_.draft_hybrid, ctx_pos, runner_.draft_user_on);
     }
 
     // A long prompt never feeds the drafter (its steps are plain from kMetalDflash2CtxCut tokens on, and the prompt-speed cost of the ingest is skipped).
     void hint_prompt_len(int slot, int prompt_len) override {
-        if (slot >= 0 && slot < (int)runner_.df2_slot_off.size()) runner_.df2_slot_off[(size_t)slot] = (prompt_len >= ink_metal::kMetalDflash2CtxCut) ? 1 : 0;
+        if (slot >= 0 && slot < (int)runner_.df2_slot_off.size()) runner_.df2_slot_off[(size_t)slot] = (prompt_len >= ink_metal::metal_dflash2_ctx_cut()) ? 1 : 0;
+        if (runner_.use_dflash2) runner_.df2.hint_prompt(slot, prompt_len);
     }
 
     std::string device_info() const override {
@@ -247,7 +248,8 @@ public:
                 fprintf(stderr, "[ink_metal] DFlash 2 is not available on Metal in this release; decoding without a drafter.\n");
         }
         if (!runner_.init(cx_, mod_, par, std::max(256, opts.max_ctx), batch_cap,
-                          enable_draft, opts.vision_path, "", err)) {
+                          enable_draft, opts.vision_path, "",
+                          opts.kv_dtype == KvDtype::FP8_E4M3, err)) {
             return false;
         }
         snaps_.resize((size_t)par);
@@ -421,13 +423,38 @@ public:
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         if (batch.n_tokens <= 0) return true;
-        if (batch.n_tokens > runner_.max_batch) {
+        // Auto-slice oversized batches or batches whose per-slot span would wrap the SWA KV ring
+        // and overwrite live keys still needed by earlier queries in the same chunk.
+        int slice_cap = runner_.max_batch;
+        if (runner_.swa_span_cap > 0 && batch.n_tokens > runner_.swa_span_cap) {
+            std::unordered_map<int, std::pair<int, int>> slot_span;
+            for (int i = 0; i < batch.n_tokens; ++i) {
+                const int s = batch.slot_ids[i];
+                const int p = batch.pos[i];
+                auto it = slot_span.find(s);
+                if (it == slot_span.end()) {
+                    slot_span.emplace(s, std::make_pair(p, p));
+                } else {
+                    it->second.first = std::min(it->second.first, p);
+                    it->second.second = std::max(it->second.second, p);
+                }
+            }
+            for (const auto& kv : slot_span) {
+                const int lo = kv.second.first;
+                const int hi = kv.second.second;
+                if (hi >= runner_.swa_ring && (hi - lo + 1) > runner_.swa_span_cap) {
+                    slice_cap = std::min(slice_cap, runner_.swa_span_cap);
+                    break;
+                }
+            }
+        }
+        if (batch.n_tokens > slice_cap) {
             const int V = mod_.man.c.vocab_unpadded;
             int out_row = 0;
             for (int off = 0; off < batch.n_tokens; ) {
-                // Split cleanly at slot boundaries when a multi-slot prefill batch exceeds max_batch
+                // Split cleanly at slot boundaries when a multi-slot prefill batch exceeds slice_cap
                 // so each single-slot run stays contiguous and hits Metal 4 NAX FlashAttention-2!
-                int take = std::min(runner_.max_batch, batch.n_tokens - off);
+                int take = std::min(slice_cap, batch.n_tokens - off);
                 if (runner_.m5.active && take >= 64) {
                     const int s0 = batch.slot_ids[off];
                     int run_end = off + 1;
