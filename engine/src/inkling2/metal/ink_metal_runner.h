@@ -25,6 +25,7 @@
 #include "strata/core/ink_draft_rule.hpp"
 #include "ink_metal_common.h"
 #include "ink_metal_m5max_cfg.h"
+#include "ink_i8_trunk_rule.h"
 #include "ink_metal_dflash2.h"
 #include "ink_metal_vision.h"
 
@@ -148,7 +149,7 @@ struct InkMetalRunner {
     mtl::Pipeline p_mpp_bf16_to_q8, p_mpp_f32_to_q8, p_mpp_q8_copy, p_mpp_sk_to_q8, p_mpp_quant_x_i8;
     mtl::Pipeline p_mpp_mm_16_64, p_mpp_mm_32_64, p_mpp_mm_64_64, p_mpp_mm_64_128, p_mpp_mm_128_64;
     mtl::Pipeline p_mpp_mm_i8_8_64, p_mpp_mm_i8_16_64, p_mpp_mm_i8_32_64, p_mpp_mm_i8_64_64, p_mpp_mm_i8_64_128;
-    mtl::Pipeline p_mpp_mv1_i8, p_mpp_mv_i8;
+    mtl::Pipeline p_mpp_mv1_i8, p_mpp_mv_i8, p_mpp_mv_i8_m1order;
     mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_fuse_gf;
     mtl::Pipeline p_mpp_moe_plan, p_mpp_moe_plan_v2, p_mpp_moe_gather;
     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128]
@@ -810,6 +811,7 @@ struct InkMetalRunner {
             p_mpp_mm_i8_64_128  = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_64_128_4");
             p_mpp_mv1_i8        = cx->pipeline(lib_mpp, "ink_mpp_mv1_i8");
             p_mpp_mv_i8         = cx->pipeline(lib_mpp, "ink_mpp_mv_i8");
+            p_mpp_mv_i8_m1order = cx->pipeline(lib_mpp, "ink_mpp_mv_i8_m1order");
             p_mpp_split_qrsg    = cx->pipeline(lib_mpp, "ink_mpp_split_qrsg");
             p_mpp_split_kv      = cx->pipeline(lib_mpp, "ink_mpp_split_kv_dyn");
             p_mpp_ctrl_fuse_gf  = cx->pipeline(lib_mpp, "ink_mpp_ctrl_fuse_gf_norm");
@@ -855,7 +857,19 @@ struct InkMetalRunner {
 
             const uint64_t ws = cx->recommended_working_set();
             mpp_decomp_cap = 0;
-            use_mpp_trunk_i8 = (m5.active && m5.use_i8_trunk);
+            {
+                ink_metal::I8TrunkInputs in;
+                in.flag = std::getenv("STRATA_INK_I8_TRUNK");
+                in.apple10 = is_apple10;
+                in.m5_fast_active = m5.active && !m5.exact;
+                in.m5_exact_active = m5.active && m5.exact;
+                in.m5_opt_out = m5.active && !m5.exact && !m5.use_i8_trunk;
+                const ink_metal::I8TrunkDecision dec = ink_metal::i8_trunk_decide(in);
+                use_mpp_trunk_i8 = dec.on;
+                if (ink_metal::i8_flag_is_on(in.flag))
+                    fprintf(stderr, "[ink_metal] STRATA_INK_I8_TRUNK=1: INT8 trunk + LM head %s (%s)\n",
+                            dec.on ? "on" : "refused", dec.why);
+            }
             use_mpp_trunk_f16 = (!use_mpp_trunk_i8) && (ws >= (24ull << 30));
             if (use_mpp_trunk_i8) {
                 b_mpp_x_i8  = al_m(std::max((size_t)8 * 9216, 3ul * MB * 4608ul));
@@ -1345,6 +1359,11 @@ struct InkMetalRunner {
             d.p = &p_mpp_mv1_i8;
             d.grid[0] = (uint32_t)((N + 31) / 32);
             d.args = {w_q, w_s, x_f32, y_f32, mtl::Arg::V(N), mtl::Arg::V(K)};
+        } else if (verify_m1_match && M >= 2 && M <= 8 && out_stride == N && (K & 15) == 0) {
+            // A verify window: sum every row in mv1's order so it matches a one-token step exactly
+            d.p = &p_mpp_mv_i8_m1order;
+            d.grid[0] = (uint32_t)((N + 31) / 32);
+            d.args = {w_q, w_s, x_f32, y_f32, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M), mtl::Arg::V(out_stride)};
         } else {
             d.p = &p_mpp_mv_i8;
             d.grid[0] = (uint32_t)((N + 15) / 16);
@@ -1724,10 +1743,7 @@ struct InkMetalRunner {
             // Q8_ROW 1B mv beats MPP at M<=4 (-4.4 ms at M=1!), MPP wins at M>=5 (-5.8 ms at M=8!).
             const bool trunk_is_q8 = (mod->man.get(p + ".attn.wq_du.weight").fmt == FMT_Q8ROW);
             const int mpp_trunk_min_m = ((m5.active && m5.exact_verify_m1_match) || verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
-            const int i8_mm_min_m = []() {
-                const char* e = std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M");
-                return (e && std::atoi(e) > 0) ? std::atoi(e) : 5;
-            }();
+            const int i8_mm_min_m = ink_metal::i8_trunk_min_m(verify_m1_match, std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M"));
             if (use_mpp && use_mpp_trunk_i8) {
                 const bool shared_qkv = (is_swa && !has_msgs);
                 const int kv_rows = is_swa ? 1024 : 1056;
@@ -2759,7 +2775,7 @@ struct InkMetalRunner {
                 }
                 const mtl::Buffer& h_src = gather_rows ? b_h_gather : b_h_norm;
                 if (use_mpp && use_mpp_trunk_i8 && w_unemb_i8_q.handle != nullptr) {
-                    if (n_lg >= 5) {
+                    if (n_lg >= ink_metal::i8_trunk_min_m(verify_m1_match, nullptr)) {
                         push_quant_x_i8(ds, mtl::Arg::B(h_src), mtl::Arg::B(b_mpp_x_i8), mtl::Arg::B(b_mpp_xs_i8), n_lg, D, true);
                         push_mpp_gemm_i8(ds, mtl::Arg::B(w_unemb_i8_q), mtl::Arg::B(w_unemb_i8_s),
                                          mtl::Arg::B(b_mpp_x_i8), mtl::Arg::B(b_mpp_xs_i8),

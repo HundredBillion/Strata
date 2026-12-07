@@ -1319,6 +1319,48 @@ kernel void ink_mpp_mv1_i8(
     if (h3) { const float v3 = simd_sum(a3) * Ws[row0 + 3]; if (lane == 0u) Y[row0 + 3] = v3; }
 }
 
+// INT8 GEMV for a verify window (M = 2..8) that adds up every row exactly like ink_mpp_mv1_i8: the same
+// lane-to-k split (16 weights per step as four float4 dots added before the accumulate), the same simd_sum,
+// the same scale multiply. A verified token then gets the logits a one-token step would, so speculative
+// decoding cannot change greedy output (STRATA_INK_M_INVARIANT=1). Needs K % 16 == 0, like mv1.
+// grid (ceil(N / 32), 1, 1), 256 threads
+kernel void ink_mpp_mv_i8_m1order(
+    device const char* W    [[buffer(0)]],
+    device const float* Ws  [[buffer(1)]],
+    device const float* X   [[buffer(2)]],
+    device float* Y         [[buffer(3)]],
+    constant int& N         [[buffer(4)]],
+    constant int& K         [[buffer(5)]],
+    constant int& M         [[buffer(6)]],
+    constant int& out_stride [[buffer(7)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5, lane = tid & 31u;
+    const int row0 = int(tg) * 32 + int(sg) * 4;
+    if (row0 >= N) return;
+    const int mm = min(M, 8);
+    const int K16 = K >> 4;
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= N) return;
+        device const char4* wp = (device const char4*)(W + (size_t)row * K);
+        float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k = int(lane); k < K16; k += 32) {
+            const int k4 = k * 4;
+            const float4 w0 = float4(wp[k4]), w1 = float4(wp[k4 + 1]), w2 = float4(wp[k4 + 2]), w3 = float4(wp[k4 + 3]);
+            for (int i = 0; i < mm; ++i) {
+                device const float4* xp = (device const float4*)(X + (size_t)i * K);
+                a[i] += dot(w0, xp[k4]) + dot(w1, xp[k4 + 1]) + dot(w2, xp[k4 + 2]) + dot(w3, xp[k4 + 3]);
+            }
+        }
+        const float sc = Ws[row];
+        for (int i = 0; i < mm; ++i) {
+            const float v = simd_sum(a[i]) * sc;
+            if (lane == 0u) Y[(size_t)i * out_stride + row] = v;
+        }
+    }
+}
+
 // Single-pass INT8 GEMV for M=2..8 (16 rows/TG = 2 rows/SG, zero weight re-reads!)
 // grid (ceil(N / 16), 1, 1), 256 threads
 kernel void ink_mpp_mv_i8(
