@@ -2933,6 +2933,32 @@ struct InkMetalRunner {
         if (step_log && M <= 16) {
             fprintf(stderr, "[steplog] M=%d pos=%d gpu_ms=%.3f\n", M, step.pos[0], last_gpu_ms);
         }
+        // Diagnostic: STRATA_INK_EXPERT_LOG=1 logs, for every forward of 2..16 rows, how many distinct experts the rows
+        // select in each layer (replay up to each router dispatch, then read b_topk_idx, which every layer reuses).
+        // Like the profiler below, the replay perturbs in-place state: for routing statistics only, never for exactness.
+        static const bool expert_log = [] { const char* e = std::getenv("STRATA_INK_EXPERT_LOG"); return e && e[0] == '1'; }();
+        if (expert_log && M >= 2 && M <= 16) {
+            const auto& cc = mod->man.c;
+            std::string per_layer;
+            int layer = 0, sum_distinct = 0;
+            for (size_t i = 0; i < ds.size(); ++i) {
+                if (ds[i].p != &p_router_topk8) continue;
+                cx->run_graph(ds, i + 1);
+                const int32_t* ids = b_topk_idx.as<int32_t>();
+                std::vector<char> seen((size_t)cc.n_experts, 0);
+                int distinct = 0;
+                for (int j = 0; j < M * cc.top_k; ++j) {
+                    const int e = ids[j];
+                    if (e >= 0 && e < cc.n_experts && !seen[(size_t)e]) { seen[(size_t)e] = 1; ++distinct; }
+                }
+                per_layer += (layer ? "," : "") + std::to_string(distinct);
+                sum_distinct += distinct;
+                ++layer;
+            }
+            cx->run_graph(ds, ds.size());   // leave the buffers as a full forward leaves them
+            fprintf(stderr, "[expertlog] M=%d pos=%d layers=%d top_k=%d experts=%d mean_distinct=%.2f per_layer=%s\n",
+                    M, step.pos[0], layer, cc.top_k, cc.n_experts, layer ? (double)sum_distinct / layer : 0.0, per_layer.c_str());
+        }
         // Diagnostic: STRATA_INK_PROF_AT_POS=P profiles a forward at prompt position P or later, timing every dispatch
         // (the M5MAX_PROF sampler below only times the first 55, about three visits, at whatever position comes second).
         static const int prof_at_pos = [] { const char* e = std::getenv("STRATA_INK_PROF_AT_POS"); return e ? std::atoi(e) : -1; }();
