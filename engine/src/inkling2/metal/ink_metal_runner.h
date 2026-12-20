@@ -2927,6 +2927,12 @@ struct InkMetalRunner {
 
         // Execute ALL 48 visits in ONE Metal command buffer!
         last_gpu_ms = exec_dispatches(ds) * 1e3;
+        // Diagnostic: one line per decode/verify forward (M <= 16) with its batch size, first position and GPU time,
+        // so a check batch can be compared with a plain step at the same context length.
+        static const bool step_log = [] { const char* e = std::getenv("STRATA_INK_STEP_LOG"); return e && e[0] == '1'; }();
+        if (step_log && M <= 16) {
+            fprintf(stderr, "[steplog] M=%d pos=%d gpu_ms=%.3f\n", M, step.pos[0], last_gpu_ms);
+        }
         if (const char* pe = std::getenv("STRATA_INK_M5MAX_PROF"); pe && pe[0] == '1') {
             static int prof_seen[4] = {0, 0, 0, 0};
             const int bk = (M == 1) ? 0 : (M == 8) ? 1 : (M == 16) ? 2 : (M >= 1024 ? 3 : -1);
