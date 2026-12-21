@@ -220,6 +220,17 @@ struct InkAttnArgs {
 };
 static_assert(sizeof(InkAttnArgs) == 32, "InkAttnArgs must be 32 B");
 
+// ink_attn_mb / ink_attn_mb_reduce (ink_metal_mpp.metal): decode and verify attention, one result per row at any M
+struct InkAttnMbArgs {
+    int32_t M;           // rows in this run, 1..8, all on one slot
+    int32_t rel_extent;
+    int32_t kv_stride;
+    int32_t bs;          // key block size, a multiple of 64; one value for the whole engine
+    int32_t nb_max;      // block stride of the partial buffers
+    float scale;         // 1 / sqrt(head_dim), applied to Q before the half conversion
+};
+static_assert(sizeof(InkAttnMbArgs) == 24, "InkAttnMbArgs must be 24 B");
+
 // Parse Section 0 JSON of Inkling-2-Mini .strata v1.1
 inline bool parse_ink_manifest(const std::string& json_text, InkManifest& m, std::string& err) {
     try {

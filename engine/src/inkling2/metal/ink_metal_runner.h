@@ -157,6 +157,7 @@ struct InkMetalRunner {
     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=8, 1=16, 2=32, 3=64, 4=128]
     mtl::Pipeline p_mpp_moe_gu_dbuf[3][5], p_mpp_moe_dn_dbuf[3][5];
     mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf, p_mpp_relpos_gqa_pf_v2;
+    mtl::Pipeline p_attn_mb, p_attn_mb_small, p_attn_mb_red;
     mtl::Pipeline p_moe_gu_sf4_shfl, p_moe_dn_sf4_shfl, p_gguf_row_dot_test;
     mtl::Pipeline p_moe_gu_rco[6], p_moe_dn_rco[6];
     uint8_t layer_rco_gu_mask[24]{}, layer_rco_dn_mask[24]{};
@@ -271,6 +272,11 @@ struct InkMetalRunner {
 
     // Metal 4 MPP workspace & optional concatenated FP16 / INT8 Q8_ROW trunk cache
     mtl::Buffer b_mpp_x_f16, b_mpp_x_i8, b_mpp_xs_i8, b_mpp_tmp_out, b_mpp_qh, b_mpp_rh;
+    // Decode / verify attention (ink_attn_mb): same result per row at any M. Opt in with STRATA_INK_ATTN_MB=1.
+    bool use_attn_mb = false;
+    static constexpr int attn_mb_bs = 256;
+    int attn_mb_nb = 0;
+    mtl::Buffer b_mb_part_o, b_mb_part_ml;
     mtl::Buffer b_mpp_srt_pair, b_mpp_pair_pos, b_mpp_tiles_128, b_mpp_tiles_64, b_mpp_tiles_32, b_mpp_tiles_16, b_mpp_tiles_8, b_mpp_meta;
     mtl::Buffer b_mpp_xs, b_mpp_hs, b_mpp_ye;
     mtl::Buffer b_pf_k_f16, b_pf_v_f16;
@@ -836,6 +842,19 @@ struct InkMetalRunner {
             p_mpp_prep_qr        = cx->pipeline(lib_mpp, "ink_mpp_prep_qr");
             p_mpp_relpos_gqa_pf  = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf");
             p_mpp_relpos_gqa_pf_v2 = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf_v2");
+            {
+                const char* e = std::getenv("STRATA_INK_ATTN_MB");
+                use_attn_mb = !kv_is_fp8 && e && e[0] == '1';
+            }
+            if (use_attn_mb) {
+                p_attn_mb_small = cx->pipeline(lib_mpp, "ink_attn_mb_small");
+                p_attn_mb      = cx->pipeline(lib_mpp, "ink_attn_mb");
+                p_attn_mb_red  = cx->pipeline(lib_mpp, "ink_attn_mb_reduce");
+                attn_mb_nb = (max_ctx + attn_mb_bs - 1) / attn_mb_bs;
+                b_mb_part_o  = cx->alloc(8ul * c.n_head * (size_t)attn_mb_nb * c.head_dim * sizeof(float));
+                b_mb_part_ml = cx->alloc(8ul * c.n_head * (size_t)attn_mb_nb * 2ul * sizeof(float));
+                std::fprintf(stderr, "[ink_metal] attention: ink_attn_mb for global decode and verify (%d keys per block, %d blocks)\n", attn_mb_bs, attn_mb_nb);
+            }
 
             const size_t mb_pad = (MB + 31ul) & ~31ul;
             const size_t max_tot_rows = MB * (size_t)c.top_k + (size_t)c.n_experts * 128ul;
@@ -2051,6 +2070,48 @@ struct InkMetalRunner {
                                        mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
                                        mtl::Arg::B(b_attn_out), mtl::Arg::V(ma)};
                             ds.push_back(std::move(da));
+                        }
+                    } else if (use_attn_mb && !is_swa) {
+                        // One kernel for one-token steps and verify windows: a row gets the same attention at any M.
+                        // Rows run in groups of up to 8 that share a slot (the group shares each K / V tile).
+                        const float sc = 1.0f / std::sqrt((float)c.head_dim);
+                        for (int first = 0; first < M;) {
+                            int end = first + 1;
+                            while (end < M && end - first < 8 && step.slot_ids[end] == step.slot_ids[first]) ++end;
+                            const int R = end - first;
+                            int kmax = 0;
+                            for (int m = first; m < end; ++m) kmax = std::max(kmax, step.pos[m]);
+                            InkAttnMbArgs mb{};
+                            mb.M = R;
+                            mb.rel_extent = c.rel_extent;
+                            mb.kv_stride = visit_kv_stride[visit];
+                            mb.bs = attn_mb_bs;
+                            mb.nb_max = attn_mb_nb;
+                            mb.scale = sc;
+                            const int nb = kmax / mb.bs + 1;
+                            const size_t head = (size_t)first * c.n_head;
+                            const size_t q_off = head * c.head_dim * sizeof(float);
+                            const size_t r_off = head * c.d_rel * sizeof(float);
+                            const size_t sink_off = head * sizeof(float);
+                            const size_t idx_off = (size_t)first * sizeof(int32_t);
+                            // The partial buffers hold one group of 8 rows; groups run one after another
+                            // (every dispatch here has a barrier), so each group reuses them from the start.
+                            const size_t part_o_off = 0, part_ml_off = 0;
+                            mtl::Dispatch d1;
+                            d1.p = R <= 2 ? &p_attn_mb_small : &p_attn_mb; d1.grid[0] = (uint32_t)nb; d1.grid[1] = (uint32_t)c.n_kv; d1.tg[0] = 128;
+                            d1.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                       mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                       mtl::Arg::B(b_mb_part_o, part_o_off), mtl::Arg::B(b_mb_part_ml, part_ml_off), mtl::Arg::V(mb)};
+                            ds.push_back(std::move(d1));
+                            mtl::Dispatch d2;
+                            d2.p = &p_attn_mb_red; d2.grid[0] = (uint32_t)R; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                            d2.args = {mtl::Arg::B(b_mb_part_o, part_o_off), mtl::Arg::B(b_mb_part_ml, part_ml_off),
+                                       mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off), mtl::Arg::B(b_attn_out, q_off),
+                                       mtl::Arg::B(b_pos, idx_off), mtl::Arg::V(mb)};
+                            ds.push_back(std::move(d2));
+                            first = end;
                         }
                     } else {
                         InkAttnArgs aa{};
