@@ -150,6 +150,8 @@ struct InkMetalRunner {
     mtl::Pipeline p_mpp_mm_16_64, p_mpp_mm_32_64, p_mpp_mm_64_64, p_mpp_mm_64_128, p_mpp_mm_128_64;
     mtl::Pipeline p_mpp_mm_i8_8_64, p_mpp_mm_i8_16_64, p_mpp_mm_i8_32_64, p_mpp_mm_i8_64_64, p_mpp_mm_i8_64_128;
     mtl::Pipeline p_mpp_mv1_i8, p_mpp_mv_i8, p_mpp_mv_i8_m1order;
+    mtl::Pipeline p_mpp_mv_i8_mb[9];   // [M], M = 2..8: m1order with M fixed at compile time (STRATA_INK_I8_MB=1)
+    bool use_i8_mb = false;
     mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_fuse_gf;
     mtl::Pipeline p_mpp_moe_plan, p_mpp_moe_plan_v2, p_mpp_moe_gather;
     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128]
@@ -1119,6 +1121,16 @@ struct InkMetalRunner {
             const char* e = std::getenv("STRATA_INK_M_INVARIANT");
             verify_m1_match = (e && e[0] == '1');
         }
+        {
+            const char* e = std::getenv("STRATA_INK_I8_MB");
+            if (e && e[0] == '1') {
+                use_i8_mb = verify_m1_match && use_mpp && use_mpp_trunk_i8;
+                if (use_i8_mb)
+                    for (int m = 2; m <= 8; ++m) p_mpp_mv_i8_mb[m] = cx->pipeline(lib_mpp, "ink_mpp_mv_i8_mb" + std::to_string(m));
+                fprintf(stderr, "[ink_metal] STRATA_INK_I8_MB=1: INT8 verify kernels %s\n",
+                        use_i8_mb ? "on (2..8 rows)" : "off (needs STRATA_INK_M_INVARIANT=1 and the INT8 trunk)");
+            }
+        }
         fprintf(stderr,
                 "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
                 max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_dspark,
@@ -1385,6 +1397,13 @@ struct InkMetalRunner {
             d.args = {w_q, w_s, x_f32, y_f32, mtl::Arg::V(N), mtl::Arg::V(K)};
         } else if (verify_m1_match && M >= 2 && M <= 8 && out_stride == N && (K & 15) == 0) {
             // A verify window: sum every row in mv1's order so it matches a one-token step exactly
+            if (use_i8_mb) {
+                d.p = &p_mpp_mv_i8_mb[M];
+                d.grid[0] = (uint32_t)((N + 23) / 24);
+                d.args = {w_q, w_s, x_f32, y_f32, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(out_stride)};
+                ds.push_back(std::move(d));
+                return;
+            }
             d.p = &p_mpp_mv_i8_m1order;
             d.grid[0] = (uint32_t)((N + 31) / 32);
             d.args = {w_q, w_s, x_f32, y_f32, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M), mtl::Arg::V(out_stride)};

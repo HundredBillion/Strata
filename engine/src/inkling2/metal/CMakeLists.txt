@@ -51,3 +51,12 @@ target_link_libraries(strata_inkling_metal PUBLIC strata_zstd_dec
 
 target_compile_definitions(strata_inkling_core PUBLIC INKLING_ENABLE_METAL=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_metal)
+
+if(STRATA_INK_BUILD_PREFIX_TESTS)
+  enable_testing()
+  add_executable(ink_i8_mb_test "${CMAKE_CURRENT_SOURCE_DIR}/ink_i8_mb_test.cpp" "${_ink_gen_hdr}")
+  target_include_directories(ink_i8_mb_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${_ink_eng_root}/metal/src")
+  target_link_libraries(ink_i8_mb_test PRIVATE strata_inkling_metal)
+  add_test(NAME ink_i8_mb COMMAND ink_i8_mb_test)
+  set_tests_properties(ink_i8_mb PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
