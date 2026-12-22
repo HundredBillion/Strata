@@ -152,6 +152,8 @@ struct InkMetalRunner {
     mtl::Pipeline p_mpp_mv1_i8, p_mpp_mv_i8, p_mpp_mv_i8_m1order;
     mtl::Pipeline p_mpp_mv_i8_mb[9];   // [M], M = 2..8: m1order with M fixed at compile time (STRATA_INK_I8_MB=1)
     bool use_i8_mb = false;
+    mtl::Pipeline p_lin_f32_mb[9];     // [M], M = 2..8: ink_linear_f32 in one pass over the weights (STRATA_INK_F32_MB=1)
+    bool use_f32_mb = false;
     mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_fuse_gf;
     mtl::Pipeline p_mpp_moe_plan, p_mpp_moe_plan_v2, p_mpp_moe_gather;
     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128]
@@ -1131,6 +1133,14 @@ struct InkMetalRunner {
                         use_i8_mb ? "on (2..8 rows)" : "off (needs STRATA_INK_M_INVARIANT=1 and the INT8 trunk)");
             }
         }
+        {
+            const char* e = std::getenv("STRATA_INK_F32_MB");
+            if (e && e[0] == '1') {
+                use_f32_mb = true;
+                for (int m = 2; m <= 8; ++m) p_lin_f32_mb[m] = cx->pipeline(lib_codecs, "ink_linear_f32_mb" + std::to_string(m));
+                fprintf(stderr, "[ink_metal] STRATA_INK_F32_MB=1: F32 verify kernels on (2..8 rows)\n");
+            }
+        }
         fprintf(stderr,
                 "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
                 max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_dspark,
@@ -1283,6 +1293,10 @@ struct InkMetalRunner {
                 d.p = &p_lin_f32_exact_mm;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.grid[1] = (uint32_t)((M + 31) / 32);
+                d.tg[0] = 128;
+            } else if (use_f32_mb && M >= 2 && M <= 8 && (K & 3) == 0) {
+                d.p = &p_lin_f32_mb[M];
+                d.grid[0] = (uint32_t)((N + 3) / 4);
                 d.tg[0] = 128;
             } else {
                 d.p = &p_lin_f32;
