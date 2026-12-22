@@ -852,7 +852,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         return true;
     };
-    const int kKeep = 16;                      // B = 1 logits kept for the window comparison
+    const int kKeep = 300;                     // B = 1 logits kept for the window comparison
     std::vector<std::vector<float>> keep;      // keep[k] = logits after feeding token k of the generated sequence
     auto run_plain = [&](std::vector<int32_t>& out, std::vector<uint64_t>* hashes, bool keep_logits) -> bool {
         if (!prefill()) return false;
@@ -982,14 +982,24 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     }
 
     // (c) verify windows: M rows of one slot in one forward_batch against the B = 1 logits of the same positions
-    for (int M : {2, 3, 4, 8}) {
-        if (M > static_cast<int>(keep.size()) || M > static_cast<int>(a1.size())) continue;
+    // Windows start at P + o: right after the prompt, and 1 row before the next 64- and 256-key boundary,
+    // so some windows straddle a K/V tile or block edge. Rows before the window are fed one at a time.
+    std::vector<int> offs = {0};
+    for (int g : {64, 256}) { const int o = ((g - P % g) % g) - 1; if (o > 0) offs.push_back(o); }
+    for (int o : offs)
+    for (int M : {2, 3, 4, 5, 6, 7, 8}) {
+        if (o + M > static_cast<int>(keep.size()) || o + M > static_cast<int>(a1.size())) continue;
         if (!prefill()) return 1;
+        for (int k = 0; k < o; ++k) {
+            batch.clear();
+            batch.push(0, P + k, a1[k], true);
+            if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "window lead: %s\n", err.c_str()); return 1; }
+        }
         // keep[k] is the logits after feeding token a1[k] at position P + k (token a1[0] is fed first)
         backend->snapshot_slot(0);   // as the serve loop does before a verify window
         batch.clear();
         batch.capture_taps = true;
-        for (int k = 0; k < M; ++k) batch.push(0, P + k, a1[k], true);
+        for (int k = 0; k < M; ++k) batch.push(0, P + o + k, a1[o + k], true);
         std::vector<float> lgm(static_cast<size_t>(V) * M);
         if (!backend->forward_batch(batch, lgm.data(), nullptr, err)) { fprintf(stderr, "window: %s\n", err.c_str()); return 1; }
         std::string rows;
@@ -997,13 +1007,14 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         double worst = 0;
         for (int k = 0; k < M; ++k) {
             const float* x = lgm.data() + static_cast<size_t>(k) * V;
-            const float* y = keep[k].data();
+            const float* y = keep[o + k].data();
             double mx = 0;
             for (int i = 0; i < V; ++i) mx = std::max(mx, static_cast<double>(std::fabs(x[i] - y[i])));
             const bool eq = std::memcmp(x, y, static_cast<size_t>(V) * 4) == 0;
             if (!eq) { ++nd; rows += " " + std::to_string(k); worst = std::max(worst, mx); }
         }
-        printf("[spec-check] window M=%d: %d of %d rows differ from B=1 (rows:%s) max|dlogit|=%.3g\n", M, nd, M, nd ? rows.c_str() : " none", worst);
+        printf("[spec-check] window M=%d at P+%d (pos %d): %d of %d rows differ from B=1 (rows:%s) max|dlogit|=%.3g\n", M, o, P + o, nd, M,
+               nd ? rows.c_str() : " none", worst);
         if (nd) rc = 1;
     }
     // (d) where does a window row first leave the B = 1 values?  The trunk hidden state after visits 5, 23, 41 and 48

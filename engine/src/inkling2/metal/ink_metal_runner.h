@@ -2988,6 +2988,77 @@ struct InkMetalRunner {
 
         // Execute ALL 48 visits in ONE Metal command buffer!
         last_gpu_ms = exec_dispatches(ds) * 1e3;
+        // Diagnostic: one line per decode/verify forward (M <= 16) with its batch size, first position and GPU time,
+        // so a check batch can be compared with a plain step at the same context length.
+        static const bool step_log = [] { const char* e = std::getenv("STRATA_INK_STEP_LOG"); return e && e[0] == '1'; }();
+        if (step_log && M <= 16) {
+            fprintf(stderr, "[steplog] M=%d pos=%d gpu_ms=%.3f\n", M, step.pos[0], last_gpu_ms);
+        }
+        // Diagnostic: STRATA_INK_PROF_AT_POS=P profiles a forward at prompt position P or later, timing every dispatch
+        // (the M5MAX_PROF sampler below only times the first 55, about three visits, at whatever position comes second).
+        static const int prof_at_pos = [] { const char* e = std::getenv("STRATA_INK_PROF_AT_POS"); return e ? std::atoi(e) : -1; }();
+        if (prof_at_pos >= 0) {
+            static bool prof_done[17] = {};   // indexed by M for M <= 16
+            // One sample each for a plain step (M=1) and a full check (M=8), the first forward of that size at or after P.
+            // Prefill chunks (M >= 1024) are never sampled: one replay of those at 30K would take minutes.
+            const bool sample = (M == 1 || M == 8) && step.pos[0] >= prof_at_pos && !prof_done[M];
+            if (sample) prof_done[M] = true;
+            static const bool prof_iso = [] { const char* e = std::getenv("STRATA_INK_PROF_ISO"); return e && e[0] == '1'; }();
+            if (sample && prof_iso) {
+                // Isolated replay: only the dispatches of one group, and the full graph without that group.
+                // iso = the group's own GPU time; drop = how much shorter the whole forward gets without it.
+                const int reps = 15;
+                auto key = [&](const mtl::Dispatch& d) {
+                    std::string k = d.p->name;
+                    if (k.rfind("ink_mpp_mv", 0) == 0) k += ":g" + std::to_string(d.grid[0]);
+                    return k;
+                };
+                auto med = [&](const std::vector<mtl::Dispatch>& g) {
+                    std::vector<double> t;
+                    for (int r = 0; r < reps; ++r) t.push_back(cx->run_graph(g) * 1e3);
+                    std::sort(t.begin(), t.end());
+                    return t[t.size() / 2];
+                };
+                std::vector<std::string> keys;
+                for (const auto& d : ds) { auto k = key(d); if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k); }
+                keys.push_back("ink_mpp_mv*");
+                const double full = med(ds);
+                fprintf(stderr, "[profiso] M=%d pos=%d forward_ms=%.3f replay_full_ms=%.3f dispatches=%zu\n", M, step.pos[0], last_gpu_ms, full, ds.size());
+                for (const auto& k : keys) {
+                    std::vector<mtl::Dispatch> in, out;
+                    const bool all = k == "ink_mpp_mv*";
+                    for (const auto& d : ds) ((all ? d.p->name.rfind("ink_mpp_mv", 0) == 0 : key(d) == k) ? in : out).push_back(d);
+                    const double iso = med(in), rest = med(out), ref = med(ds);
+                    fprintf(stderr, "[profiso] M=%d pos=%d kernel=%s n=%zu iso=%.3f drop=%.3f ref=%.3f\n", M, step.pos[0], k.c_str(), in.size(), iso, ref - rest, ref);
+                }
+            }
+            if (sample && !prof_iso) {
+                // Prefix replay: dispatch k's time = time(first k) - time(first k-1), each prefix timed as the minimum
+                // of STRATA_INK_PROF_REPS runs (default 3). Differences keep their sign so jitter cancels and the
+                // per-kernel times add up to the full forward. Costs about reps * n/2 full forwards.
+                static const int reps = [] { const char* e = std::getenv("STRATA_INK_PROF_REPS"); return e ? std::max(1, std::atoi(e)) : 3; }();
+                std::unordered_map<std::string, double> ms_by;
+                std::unordered_map<std::string, int> n_by;
+                double prev = 0.0;
+                for (size_t k = 1; k <= ds.size(); ++k) {
+                    double cur = 1e30;
+                    for (int r = 0; r < reps; ++r) cur = std::min(cur, cx->run_graph(ds, k) * 1e3);
+                    ms_by[ds[k - 1].p->name] += cur - prev;
+                    n_by[ds[k - 1].p->name] += 1;
+                    prev = cur;
+                }
+                std::vector<std::pair<std::string, double>> rank(ms_by.begin(), ms_by.end());
+                std::sort(rank.begin(), rank.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                fprintf(stderr, "[profpos] M=%d pos=%d forward_ms=%.3f replay_full_ms=%.3f dispatches=%zu reps=%d\n",
+                        M, step.pos[0], last_gpu_ms, prev, ds.size(), reps);
+                // Replaying the prefixes re-runs state that a forward updates in place, so later logits drift
+                // (spec-check: plain runs differ at every step after a sample). Use for timing only, never for exactness.
+                fprintf(stderr, "[profpos] warning: replay perturbed the model state; output after this point is not exact\n");
+                for (const auto& [name, ms] : rank) {
+                    fprintf(stderr, "[profpos] M=%d pos=%d kernel=%s n=%d ms=%.4f\n", M, step.pos[0], name.c_str(), n_by[name], ms);
+                }
+            }
+        }
         if (const char* pe = std::getenv("STRATA_INK_M5MAX_PROF"); pe && pe[0] == '1') {
             static int prof_seen[4] = {0, 0, 0, 0};
             const int bk = (M == 1) ? 0 : (M == 8) ? 1 : (M == 16) ? 2 : (M >= 1024 ? 3 : -1);

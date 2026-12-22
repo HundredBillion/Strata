@@ -1099,6 +1099,11 @@ private:
         float draft_conf[7]{};
         const int n_avail = runner_.df2.draft_block8(slot, anchor_tok, anchor_pos, draft_ids, draft_conf);
         const int n_draft = choose_df2_draft_len(draft_conf, std::min(n_avail, max_emit - 1));
+        // Diagnostic (STRATA_INK_STEP_LOG=1): the drafter's wall time for this check, next to the [steplog] verify lines.
+        static const bool step_log = [] { const char* e = std::getenv("STRATA_INK_STEP_LOG"); return e && e[0] == '1'; }();
+        if (step_log) {
+            fprintf(stderr, "[steplog] draft pos=%d n=%d ms=%.3f\n", anchor_pos, n_draft, (mtl::now_s() - t_step0) * 1e3);
+        }
 
         if (n_draft <= 0) {
             const double t0 = mtl::now_s();
