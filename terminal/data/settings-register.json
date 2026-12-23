@@ -26009,6 +26009,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_ATTN_MB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 850,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9b336a98c8",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "9b336a98c8",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "inkling2/metal",
+   "note": "Metal (Apple10, Metal 4), FP16 K/V: 1 = one attention kernel shares the cache tiles across the rows of a drafting check on the global layers. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_ATTN_PROBE",
    "backends": [
     "cuda-hip"
@@ -26820,6 +26853,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DFLASH2_CTX_CUT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 41,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4cee72acc5",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "4cee72acc5",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "inkling2/metal",
+   "note": "Metal DFlash 2: N = from this many tokens of context a step is plain and a prompt this long never feeds the drafter. Unset keeps 3072.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DFLASH2_DUMP",
    "backends": [
     "cuda-hip"
@@ -27453,6 +27519,39 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "DFlash 2 drafter tuning / format switches (weights format, slots, codebook, confidence exponent, profile, dump).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_DFLASH2_TAIL_INGEST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_dflash2.h",
+     "line": 421,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "582dbe00b2",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "582dbe00b2",
+   "last_date": "2026-12-16",
+   "status": "rollback",
+   "owner": "inkling2/metal",
+   "note": "Metal DFlash 2: on by default, a prefill batch skips the prompt rows the drafter's window can never attend. =0 ingests every prompt row (the old behaviour).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28220,6 +28319,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_F32_MB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 1137,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e50d33c00c",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "e50d33c00c",
+   "last_date": "2026-12-22",
+   "status": "opt-in",
+   "owner": "inkling2/metal",
+   "note": "Metal: 1 = a drafting check of 2 to 8 rows reads the F32 controller and router weights once (same bytes out as the one-row kernel). Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_FAST_KERNELS",
    "backends": [
     "cuda-hip",
@@ -28680,6 +28812,72 @@
    "status": "default",
    "owner": "inkling2/cuda",
    "note": "INT8-screened exact top-128 of the head (PERF-STEP). Unset: on in the RTX 5090 fast set, off in exact mode; =0/1 forces. _CHECK is a debug comparison.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_I8_MB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 1127,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f559672ea0",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "f559672ea0",
+   "last_date": "2026-12-22",
+   "status": "opt-in",
+   "owner": "inkling2/metal",
+   "note": "Metal: 1 = the INT8 trunk kernels for a drafting check of 2 to 8 rows have the batch size fixed at compile time (same bytes out as the one-row kernel). Needs STRATA_INK_M_INVARIANT=1 and the INT8 trunk. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_I8_TRUNK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 886,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5ee7279e84",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "5ee7279e84",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "inkling2/metal",
+   "note": "Metal (Apple10): 1 = the trunk and the LM head run in INT8 without the rest of the M5 Max fast mode. Lossy, off by default; refused with the M5 Max exact mode.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29916,6 +30114,39 @@
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA sm_80..89 (0221 INKSPEED): =1 uses the old SF4 / MX8 expert kernel for batches of 24 or more tokens instead of the batched kernel that reads each expert once (bit-identical results, 40 to 54 percent faster at C32 / C64 on the A6000); A/B and rollback switch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_M_INVARIANT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/metal/ink_metal_runner.h",
+     "line": 1123,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a7455005a8",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "f559672ea0",
+   "last_date": "2026-12-22",
+   "status": "opt-in",
+   "owner": "inkling2/metal",
+   "note": "Metal: 1 = the rows of a drafting check of 2 to 8 rows are summed in the one-row order, so greedy text is the same with drafting on and off. Off by default; not used in the M5 Max fast mode.",
    "retire_after": "",
    "retired_in": ""
   },
