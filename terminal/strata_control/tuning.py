@@ -49,6 +49,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 from strata_control import sysinfo
 from strata_control.childenv import quiet_crash_env
 import statistics
