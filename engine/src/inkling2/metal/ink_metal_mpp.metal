@@ -1582,6 +1582,73 @@ kernel void ink_mpp_mv_i8_m1order(
     }
 }
 
+// ink_mpp_mv_i8_m1order with the batch size fixed at compile time (STRATA_INK_I8_MB=1). Three weight rows share
+// each X load, and only one float4 step of W and X is live at a time. Every output still adds, per lane,
+// a += ((d0 + d1) + d2) + d3 and then simd_sum(a) * scale, which is mv1's order: only the interleaving of
+// independent sums differs. An INT8 weight is exact in half. Needs K % 16 == 0 and M == MM.
+// grid (ceil(N / 24), 1, 1), 256 threads
+template <int MM>
+kernel void ink_mpp_mv_i8_mb(
+    device const char* W    [[buffer(0)]],
+    device const float* Ws  [[buffer(1)]],
+    device const float* X   [[buffer(2)]],
+    device float* Y         [[buffer(3)]],
+    constant int& N         [[buffer(4)]],
+    constant int& K         [[buffer(5)]],
+    constant int& out_stride [[buffer(6)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int R = 3;
+    const uint sg = tid >> 5, lane = tid & 31u;
+    const int row0 = (int(tg) * 8 + int(sg)) * R;
+    if (row0 >= N) return;
+    const int K16 = K >> 4, K4 = K >> 2;
+    device const float4* xb = (device const float4*)X;
+    device const char4* wp[R];
+    float a[R][MM];
+    for (int r = 0; r < R; ++r) {
+        wp[r] = (device const char4*)(W + (size_t)min(row0 + r, N - 1) * K);   // past the end: read the last row, write nothing
+        for (int i = 0; i < MM; ++i) a[r][i] = 0.0f;
+    }
+    for (int k = int(lane); k < K16; k += 32) {
+        const int k4 = k * 4;
+        float d[R][MM];
+        for (int j = 0; j < 4; ++j) {
+            half4 w[R];
+            for (int r = 0; r < R; ++r) w[r] = half4(wp[r][k4 + j]);
+            for (int i = 0; i < MM; ++i) {
+                const float4 x = xb[i * K4 + k4 + j];
+                for (int r = 0; r < R; ++r) {
+                    const float t = dot(float4(w[r]), x);
+                    d[r][i] = (j == 0) ? t : d[r][i] + t;
+                }
+            }
+        }
+        for (int r = 0; r < R; ++r)
+            for (int i = 0; i < MM; ++i) a[r][i] += d[r][i];
+    }
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row >= N) return;
+        const float sc = Ws[row];
+        for (int i = 0; i < MM; ++i) {
+            const float v = simd_sum(a[r][i]) * sc;
+            if (lane == 0u) Y[(size_t)i * out_stride + row] = v;
+        }
+    }
+}
+#define INK_MPP_MV_I8_MB(MM) \
+    template [[host_name("ink_mpp_mv_i8_mb" #MM)]] kernel void ink_mpp_mv_i8_mb<MM>( \
+        device const char*, device const float*, device const float*, device float*, \
+        constant int&, constant int&, constant int&, uint, uint);
+INK_MPP_MV_I8_MB(2)
+INK_MPP_MV_I8_MB(3)
+INK_MPP_MV_I8_MB(4)
+INK_MPP_MV_I8_MB(5)
+INK_MPP_MV_I8_MB(6)
+INK_MPP_MV_I8_MB(7)
+INK_MPP_MV_I8_MB(8)
+
 // Single-pass INT8 GEMV for M=2..8 (16 rows/TG = 2 rows/SG, zero weight re-reads!)
 // grid (ceil(N / 16), 1, 1), 256 threads
 kernel void ink_mpp_mv_i8(

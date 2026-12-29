@@ -1281,6 +1281,47 @@ kernel void ink_linear_f32(
     }
 }
 
+// ink_linear_f32 for 2..8 rows with the batch size fixed at compile time (STRATA_INK_F32_MB=1). One pass over W
+// serves every row; ink_linear_f32 reads W again for rows 4..7. Each output adds a += dot(w, x) per lane and then
+// simd_sum(a), the one-row order. Needs K % 4 == 0 and M == MM.
+// grid (ceil(N / 4), 1, 1), 128 threads
+template <int MM>
+kernel void ink_linear_f32_mb(
+    device const float* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y       [[buffer(2)]],
+    constant int& N       [[buffer(3)]],
+    constant int& K       [[buffer(4)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5, lane = tid & 31u;
+    const int row = int(tg) * 4 + int(sg);
+    if (row >= N) return;
+    const int K4 = K >> 2;
+    device const float4* w4 = (device const float4*)(W + (size_t)row * K);
+    device const float4* x4 = (device const float4*)X;
+    float a[MM];
+    for (int i = 0; i < MM; ++i) a[i] = 0.0f;
+    for (int k = int(lane); k < K4; k += 32) {
+        const float4 w = w4[k];
+        for (int i = 0; i < MM; ++i) a[i] += dot(w, x4[i * K4 + k]);
+    }
+    for (int i = 0; i < MM; ++i) {
+        const float v = simd_sum(a[i]);
+        if (lane == 0u) Y[(size_t)i * N + row] = v;
+    }
+}
+#define INK_LINEAR_F32_MB(MM) \
+    template [[host_name("ink_linear_f32_mb" #MM)]] kernel void ink_linear_f32_mb<MM>( \
+        device const float*, device const float*, device float*, constant int&, constant int&, uint, uint);
+INK_LINEAR_F32_MB(2)
+INK_LINEAR_F32_MB(3)
+INK_LINEAR_F32_MB(4)
+INK_LINEAR_F32_MB(5)
+INK_LINEAR_F32_MB(6)
+INK_LINEAR_F32_MB(7)
+INK_LINEAR_F32_MB(8)
+
 // --- Exact FP32 simdgroup_float8x8 Tiled GEMM (BM=32, BN=32, BK=16, 4 SGs = 128 threads, ZERO FP16 truncation!)
 // Used for MoE router at M >= 64 -> ~70x faster than serial ink_linear_f32 with exact FP32 routing!
 kernel void ink_linear_f32_exact_mm(
