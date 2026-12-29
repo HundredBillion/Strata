@@ -781,6 +781,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     };
 
     auto finish_req = [&](ActiveReq& rq, const char* reason) {
+        if (const char* e = std::getenv("STRATA_INK_STEP_LOG"); e && e[0] == '1')
+            std::fprintf(stderr, "[passlog] finish %s generated=%d hold=%d cur_pos=%d cached=%zu\n", reason, rq.generated, rq.s.hold_budget, rq.cur_pos, rq.cached_prefix.size());
         const double dec_ms = (rq.decode_t0 > 0.0) ? (now_s() - rq.decode_t0) * 1000.0 : 0.0;
         if (rq.is_solo) {
             // Emit full 9-field DONE line so server.py _parse_done() records drafts_accepted, drafts_offered, reused (#6633, #6627)!
@@ -1021,6 +1023,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.pin = pg.images.empty() ? pg.pin : 0;
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
+        if (const char* e = std::getenv("STRATA_INK_STEP_LOG"); e && e[0] == '1')
+            std::fprintf(stderr, "[passlog] start prompt=%d reuse=%d cached=%zu hold=%d\n", rq.prompt_len, reuse, rq.cached_prefix.size(), rq.s.hold_budget);
         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
         // request's first pass, at the end of the prompt the client sends back, stays; this pass's longer prompt would replace it.
         // A prompt with pictures (pic_reuse) takes the checkpoint at its end too (or at the tail-role position when that is not inside a picture).
@@ -1201,9 +1205,22 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             continue;
         }
 
+        // The thinking budget's hold (GEN hold=N:ID) ends a pass the way the plain step below does: at the first token past N
+        // that is not ID. A drafting step may emit at most up to N, so the pass ends with the session at exactly the tokens
+        // it sent and the wrap-up continues from it (past N, only plain steps run). ext_gen requests do not hold.
+        auto holds = [](const ActiveReq& r) { return r.s.hold_budget > 0 && !r.is_ext_gen; };
+        auto spec_cap = [&](const ActiveReq& r) { return std::min(r.max_new, holds(r) ? r.s.hold_budget : r.max_new) - r.generated; };
+        // The hold ends the pass at the budget unless the token is the reasoning's end (ID); once ID is written the
+        // thinking is over and the hold is off for the rest of the pass, as in the main engine.
+        auto hit_hold_tok = [&](ActiveReq& r, int32_t t) {
+            if (!holds(r)) return false;
+            if (t == r.s.hold_token_id) { r.s.hold_budget = 0; return false; }
+            return r.generated >= r.s.hold_budget;
+        };
+
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
         if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
-            reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
+            spec_cap(reqs[sole_slot]) >= 2 &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
@@ -1213,7 +1230,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int32_t emitted[32]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                const int max_emit = std::min(spec_cap(rq), std::max(1, eff_max_ctx - rq.cur_pos - 2));
                 const double gov_t0 = now_s();
                 const int n_emit = backend.dspark_spec_step_greedy(
                     rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted, serr);
@@ -1241,6 +1258,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
+                        if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; break; }
                         if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
                     }
                     if (!done) {
@@ -1261,7 +1279,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int32_t emitted[16]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 1));
+                const int max_emit = std::min(spec_cap(rq), std::max(1, eff_max_ctx - rq.cur_pos - 1));
                 const double gov_t0 = now_s();
                 const uint64_t rng_seed = rq.s.seed ? rq.s.seed : rq.rng();
                 const uint64_t rng_off = static_cast<uint64_t>(rq.cur_pos) * 65537ULL + static_cast<uint64_t>(rq.generated) * 131ULL;
@@ -1293,6 +1311,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
+                        if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; break; }
                         if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
                     }
                     if (!done) {
@@ -1310,7 +1329,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             int32_t draft_ids[8]{};
             std::string derr;
-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            const int max_d = std::min(7, spec_cap(rq) - 1);
             const double gov_b0 = now_s();
             int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
@@ -1357,6 +1376,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                     if (is_stop_tok(tok)) { fin = "stop"; done = true; ++accepted; break; }
                     if (rq.generated >= rq.max_new) { fin = "length"; done = true; ++accepted; break; }
+                    if (hit_hold_tok(rq, tok)) { fin = "hold"; done = true; ++accepted; break; }
                     if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; ++accepted; break; }
                     if (i < nd && draft_ok) {
                         ++accepted;
@@ -1375,6 +1395,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.cur_pos += accepted;
                     if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
                 } else if (fin) {
+                    // The request ends inside the window: take the slot back to the rows it kept, as the fused step does,
+                    // so a later pass that resumes from cached_prefix (the thinking budget's wrap-up) starts from the same state.
+                    if (accepted <= nd) backend.rollback_slot(rq.slot, rq.cur_pos + accepted);
+                    rq.cur_pos += accepted;
                     finish_req(rq, fin);
                 }
                 continue;
@@ -1683,7 +1707,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
-            const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
+            const bool hit_hold = hit_hold_tok(rq, tok);
             const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
 
             if (rq.is_solo) {
